@@ -1,0 +1,280 @@
+import os
+from dotenv import load_dotenv
+
+# LangChain modules (modular imports per v0.2+)
+from langchain_community.document_loaders import TextLoader, DirectoryLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_chroma import Chroma
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+
+# Load environment variables
+load_dotenv()
+
+
+# =========================
+# 1️⃣ LOAD DOCUMENTS
+# =========================
+def load_documents(docs_path="train"):
+    """Load all .txt files from the specified directory"""
+    print(f"Loading documents from '{docs_path}'...")
+
+    if not os.path.exists(docs_path):
+        raise FileNotFoundError(f" Directory '{docs_path}' does not exist. Please create it and add your files.")
+
+    loader = DirectoryLoader(
+        path=docs_path,
+        glob="*.txt",
+        loader_cls=TextLoader
+    )
+
+    documents = loader.load()
+
+    if len(documents) == 0:
+        raise FileNotFoundError(f" No text documents found in '{docs_path}'.")
+
+    # Preview first 2 docs
+    for i, doc in enumerate(documents[:2]):
+        print(f"\n📄 Document {i+1}: {doc.metadata['source']}")
+        print(f"  Length: {len(doc.page_content)} chars")
+        print(f"  Preview: {doc.page_content[:120]}...")
+
+    return documents
+
+
+# =========================
+# 2️⃣ SPLIT INTO CHUNKS
+# =========================
+def split_documents(documents, chunk_size=300, chunk_overlap=50):
+    """Split documents into smaller chunks"""
+    print("Splitting documents into chunks...")
+
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap
+    )
+
+    chunks = text_splitter.split_documents(documents)
+
+    for i, chunk in enumerate(chunks[:3]):
+        print(f"\n--- Chunk {i+1} ---")
+        print(f"Source: {chunk.metadata['source']}")
+        print(f"Length: {len(chunk.page_content)}")
+        print(f"Content: {chunk.page_content[:200]}...")
+
+    print(f"\n Total chunks created: {len(chunks)}")
+    return chunks
+
+
+# =========================
+# 3️⃣ CREATE VECTOR STORE
+# =========================
+def create_vector_store(chunks, persist_directory="db/chroma_db"):
+    """Embed and persist chunks into Chroma vector store"""
+    print("Creating embeddings and storing in ChromaDB...")
+
+    embedding_model = OpenAIEmbeddings(model="text-embedding-3-small")
+
+    vectorstore = Chroma.from_documents(
+        documents=chunks,
+        embedding=embedding_model,
+        persist_directory=persist_directory,
+        collection_metadata={"hnsw:space": "cosine"}
+    )
+
+    print(f" Vector store created and saved to '{persist_directory}'")
+    return vectorstore
+
+
+# =========================
+# 4️⃣ MAIN SETUP
+# =========================
+def main():
+    print("\n🚀 Initializing data processing pipeline...\n")
+    documents = load_documents("train")
+    chunks = split_documents(documents)
+    create_vector_store(chunks)
+    print("\n Setup complete! Database ready for queries.\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+# =========================
+# 5️⃣ LOAD VECTORSTORE + MODEL
+# =========================
+PERSIST_DIR = "db/chroma_db"
+embedding_model = OpenAIEmbeddings(model="text-embedding-3-small")
+
+db = Chroma(
+    persist_directory=PERSIST_DIR,
+    embedding_function=embedding_model,
+    collection_metadata={"hnsw:space": "cosine"}
+)
+
+retriever = db.as_retriever(
+    search_type="similarity_score_threshold",
+    search_kwargs={"k": 3, "score_threshold": 0.4}
+)
+
+model = ChatOpenAI(model="gpt-4o")
+chat_history = []
+
+
+# =========================
+# 6️⃣ ASK QUESTION PIPELINE
+# =========================
+def ask_question(user_question):
+    user_question = "What is the GPA for kekeli"
+    """Answer a user question using retrieved context from Chroma"""
+    print(f" You asked: {user_question}")
+
+    # Rephrase user question considering prior chat context
+    if chat_history:
+        history_prompt = [
+            SystemMessage(content="You are a helpful assistant that rewrites user queries "
+                                  "into clear, standalone questions using previous chat context.")
+        ] + chat_history + [
+            HumanMessage(content=f"Rewrite this question clearly: {user_question}")
+        ]
+        rephrase_result = model.invoke(history_prompt)
+        search_question = rephrase_result.content.strip()
+    else:
+        search_question = user_question
+
+    print(f"🔍 Searching for: {search_question}")
+
+    # Retrieve top-matching chunks
+    relevant_docs = retriever.invoke(search_question)
+
+    print(f"📚 Found {len(relevant_docs)} relevant document(s).")
+    for i, doc in enumerate(relevant_docs, 1):
+        print(f"  Doc {i} preview: {doc.page_content[:150]}...")
+
+    # Build combined prompt
+    combined_input = f"""Based on the following documents, answer the question below.
+
+Question: {search_question}
+
+Documents:
+{chr(10).join([f"- {doc.page_content}" for doc in relevant_docs])}
+
+Please respond concisely and only use the provided context. If not found, say:
+"I don't have enough information to answer that question based on the provided documents."
+"""
+
+    # Generate AI answer
+    messages = [
+        SystemMessage(content="You are a helpful assistant answering questions based only on provided documents."),
+        HumanMessage(content=combined_input)
+    ]
+
+    result = model.invoke(messages)
+    answer = result.content
+
+    # Maintain chat history (truncate to avoid memory bloat)
+    chat_history.extend([
+        HumanMessage(content=user_question),
+        AIMessage(content=answer)
+    ])
+    if len(chat_history) > 20:
+        chat_history[:] = chat_history[-20:]
+
+    print(f"\n💬 Answer: {answer}\n")
+    return answer
+# =========================
+# 7️⃣ INTERACTIVE CHAT LOOP
+# =========================
+def start_chat():
+    print("\n🧠 Eleesa AI is online! Ask me anything based on your course contenet.")
+    print("Type 'exit' or 'quit' to end the session.\n")
+
+    while True:
+        user_input = input("🧑‍💻 You: ").strip()
+        if user_input.lower() in ["exit", "quit"]:
+            print("👋 Session ended. Goodbye!")
+            break
+        if not user_input:
+            continue
+
+        # Generate and display answer
+        try:
+            response = ask_question(user_input)
+            print(f"🤖 Eleesa: {response}\n")
+        except Exception as e:
+            print(f"⚠️ Error: {e}\n")
+
+
+# Run the chat interface
+if __name__ == "__main__":
+    # Only run setup if needed (to avoid recomputing embeddings every time)
+    if not os.path.exists("db/chroma_db"):
+        main()
+    start_chat()
+
+# Synthetic Questions: 
+# ========================
+# GENERAL COURSE QUERIES
+# ========================
+
+# "Find materials about circuit analysis"
+# "Show me resources on digital electronics"
+# "I need content about power systems"
+# "Get me information on microcontrollers"
+# "What do you have on signal processing?"
+# "Find study materials for electromagnetic theory"
+# "Show content related to control systems"
+# "I need resources about semiconductor devices"
+# "Get materials on analog circuits"
+# "Find information about electrical machines"
+
+# ========================
+# VIDEO-SPECIFIC QUERIES
+# ========================
+
+# "Show me videos about Kirchhoff's laws"
+# "I need a video explaining op-amp circuits"
+# "Find video lectures on three-phase systems"
+# "Get me tutorial videos for Arduino programming"
+# "Show videos about transistor operation"
+# "I want to watch videos on PCB design"
+# "Find video explanations of Fourier transforms"
+# "Get me videos about motor control"
+# "Show me lecture videos on transmission lines"
+# "I need videos explaining MOSFET characteristics"
+# "Find short videos about Ohm's law applications"
+# "Show me all available videos for power electronics"
+# "Get video tutorials on PLC programming"
+# "I want videos about filter design"
+# "Find videos explaining AC circuit analysis"
+# "Show me demonstration videos for oscilloscope usage"
+# "Get me videos on FPGA programming"
+# "Find animated videos about electromagnetic induction"
+# "Show videos about logic gates and Boolean algebra"
+# "I need video walkthroughs of circuit simulations"
+
+# ========================
+# PDF-SPECIFIC QUERIES
+# ========================
+
+# "Find PDF notes on network theorems"
+# "Show me PDF textbooks about digital signal processing"
+# "I need PDF slides from the power systems lecture"
+# "Get me PDF study guides for the circuits midterm"
+# "Find PDF handouts on diode applications"
+# "Show all PDF materials for chapter 5 on transformers"
+# "I need the PDF version of the lab manual"
+# "Get me PDF research papers about renewable energy systems"
+# "Find PDF worksheets for mesh and nodal analysis"
+# "Show me PDF summaries of Maxwell's equations"
+# "I need PDF notes on embedded systems"
+# "Find PDF lecture slides about PID controllers"
+# "Get me PDF documentation for microprocessor architecture"
+# "Show PDFs with solved problems on AC circuits"
+# "I need PDF reading materials on VLSI design"
+# "Find the PDF assignment on filter circuits"
+# "Show me PDF cheat sheets for electrical formulas"
+# "Get PDF case studies about power distribution"
+# "I need PDF lab manuals for electronics experiments"
+# "Find all PDF resources on instrument
